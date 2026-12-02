@@ -116,16 +116,16 @@ impl InstanceManager {
     ) -> Result<ApplicationInstance, InstanceManagerError> {
         self.reconcile();
 
-        // Prevent lifecycle events from being consumed before the new
-        // instance has been associated with its process launch ID.
-        let lifecycle_guard = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
         let application_id = application_id.into();
 
+        // Reserve the instance ID and publish Starting before spawning.
+        // Do not hold lifecycle_lock while the OS creates the process.
         let id = {
+            let _lifecycle_guard = self
+                .lifecycle_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
             let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
 
             let id = loop {
@@ -151,7 +151,9 @@ impl InstanceManager {
             id
         };
 
-        let process = match self.processes.launch(plan) {
+        // The worker keeps this child pending: it cannot publish Started or
+        // reap the process until the instance has registered its identity.
+        let process = match self.processes.launch_deferred(plan) {
             Ok(process) => process,
             Err(error) => {
                 self.registry
@@ -164,16 +166,35 @@ impl InstanceManager {
             }
         };
 
-        {
-            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        // Associate the process before activation can publish lifecycle events.
+        // Reconciliation uses the same lock, preserving event ordering.
+        let activation = {
+            let _lifecycle_guard = self
+                .lifecycle_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
 
-            if let Some(instance) = registry.instances.get_mut(&id) {
-                instance.process = Some(process);
-                instance.lifecycle = InstanceLifecycle::Running;
+            {
+                let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+
+                if let Some(instance) = registry.instances.get_mut(&id) {
+                    instance.process = Some(process.clone());
+                }
             }
+
+            self.processes.activate(process.launch_id)
+        };
+
+        if let Err(error) = activation {
+            self.registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .instances
+                .remove(&id);
+
+            return Err(error.into());
         }
 
-        drop(lifecycle_guard);
         self.reconcile();
 
         self.get(id)
@@ -332,6 +353,31 @@ impl InstanceManager {
         instances
     }
 
+    /// Find the unique running application instance for a process ID.
+    ///
+    /// This is a registry-only lookup and deliberately does not reconcile
+    /// process events. Callers must still use attach_window, which reconciles
+    /// lifecycle events before modifying window ownership.
+    pub fn running_instance_for_pid(&self, pid: u32) -> Option<ApplicationInstanceId> {
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut matches = registry.instances.values().filter(|instance| {
+            instance.lifecycle == InstanceLifecycle::Running
+                && instance
+                    .process
+                    .as_ref()
+                    .is_some_and(|process| process.pid == pid)
+        });
+
+        let id = matches.next()?.id;
+
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
     /// Apply queued process lifecycle events to the instance registry.
     ///
     /// This is called automatically by public read and mutation operations.
@@ -424,6 +470,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn resolves_unique_running_instance_by_pid() {
+        let manager = InstanceManager::new().unwrap();
+        let instance = manager
+            .launch("org.example.Lookup.desktop", process_plan("10"))
+            .unwrap();
+        let pid = instance.process.as_ref().unwrap().pid;
+
+        assert_eq!(manager.running_instance_for_pid(pid), Some(instance.id));
+        assert_eq!(manager.running_instance_for_pid(u32::MAX), None);
+
+        manager.stop(instance.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_ambiguous_running_instance_pid() {
+        let manager = InstanceManager::new().unwrap();
+        let first = manager
+            .launch("org.example.First.desktop", process_plan("10"))
+            .unwrap();
+        let second = manager
+            .launch("org.example.Second.desktop", process_plan("10"))
+            .unwrap();
+        let shared_pid = first.process.as_ref().unwrap().pid;
+
+        {
+            let mut registry = manager.registry.lock().unwrap_or_else(|e| e.into_inner());
+            registry
+                .instances
+                .get_mut(&second.id)
+                .unwrap()
+                .process
+                .as_mut()
+                .unwrap()
+                .pid = shared_pid;
+        }
+
+        assert_eq!(manager.running_instance_for_pid(shared_pid), None);
+
+        manager.stop(first.id).unwrap();
+        manager.stop(second.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn supports_multiple_instances_of_the_same_application() {
         let manager = InstanceManager::new().unwrap();
 
@@ -495,6 +586,48 @@ mod tests {
 
         manager.stop(first.id).unwrap();
         manager.stop(second.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn immediate_exit_is_reconciled_after_deferred_activation() {
+        let manager = InstanceManager::new().unwrap();
+        let plan = LaunchPlan::Process {
+            executable: PathBuf::from("/bin/sh"),
+            arguments: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            working_directory: None,
+            startup_wm_class: Some("ImmediateExit".into()),
+        };
+
+        let instance = manager
+            .launch("org.example.ImmediateExit.desktop", plan)
+            .unwrap();
+
+        let launch_id = instance.process.as_ref().unwrap().launch_id;
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        loop {
+            let current = manager.get(instance.id).unwrap();
+
+            assert_eq!(
+                current.process.as_ref().map(|process| process.launch_id),
+                Some(launch_id),
+                "the process identity must remain associated with its instance"
+            );
+
+            if let InstanceLifecycle::Exited { success, exit_code } = current.lifecycle {
+                assert!(success, "the immediate process should exit successfully");
+                assert_eq!(exit_code, Some(0));
+                break;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "immediate process exit was not reconciled"
+            );
+
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(unix)]

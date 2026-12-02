@@ -71,9 +71,13 @@ struct SharedState {
 }
 
 enum WorkerCommand {
-    Launch {
+    LaunchDeferred {
         plan: LaunchPlan,
         reply: Sender<Result<RunningProcess, ProcessManagerError>>,
+    },
+    Activate {
+        launch_id: u64,
+        reply: Sender<Result<(), ProcessManagerError>>,
     },
     Stop {
         launch_id: u64,
@@ -133,13 +137,41 @@ impl ProcessManager {
         })
     }
 
-    /// Request an application launch and receive its process identity.
+    /// Request an application launch and receive its active process identity.
+    ///
+    /// The process is registered with the worker before this method returns.
     pub fn launch(&self, plan: LaunchPlan) -> Result<RunningProcess, ProcessManagerError> {
+        let process = self.launch_deferred(plan)?;
+        self.activate(process.launch_id)?;
+        Ok(process)
+    }
+
+    /// Spawn a process without publishing it to snapshots or lifecycle subscribers.
+    ///
+    /// The caller must register the returned identity before calling `activate`.
+    pub(crate) fn launch_deferred(
+        &self,
+        plan: LaunchPlan,
+    ) -> Result<RunningProcess, ProcessManagerError> {
         let (reply, response) = mpsc::channel();
 
         self.inner
             .commands
-            .send(WorkerCommand::Launch { plan, reply })
+            .send(WorkerCommand::LaunchDeferred { plan, reply })
+            .map_err(|_| ProcessManagerError::WorkerUnavailable)?;
+
+        response
+            .recv()
+            .map_err(|_| ProcessManagerError::WorkerUnavailable)?
+    }
+
+    /// Publish a deferred process and begin normal lifecycle monitoring.
+    pub(crate) fn activate(&self, launch_id: u64) -> Result<(), ProcessManagerError> {
+        let (reply, response) = mpsc::channel();
+
+        self.inner
+            .commands
+            .send(WorkerCommand::Activate { launch_id, reply })
             .map_err(|_| ProcessManagerError::WorkerUnavailable)?;
 
         response
@@ -188,12 +220,13 @@ impl ProcessManager {
 }
 
 fn worker_loop(receiver: Receiver<WorkerCommand>, shared: Arc<SharedState>) {
+    let mut pending_children: HashMap<u64, (RunningProcess, Child)> = HashMap::new();
     let mut children: HashMap<u64, (RunningProcess, Child)> = HashMap::new();
     let mut next_id = 1u64;
 
     loop {
         match receiver.recv_timeout(POLL_INTERVAL) {
-            Ok(WorkerCommand::Launch { plan, reply }) => {
+            Ok(WorkerCommand::LaunchDeferred { plan, reply }) => {
                 let metadata = match &plan {
                     LaunchPlan::Process {
                         executable,
@@ -213,8 +246,19 @@ fn worker_loop(receiver: Receiver<WorkerCommand>, shared: Arc<SharedState>) {
                         };
 
                         next_id = next_id.wrapping_add(1).max(1);
+                        pending_children.insert(process.launch_id, (process.clone(), child));
+                        Ok(process)
+                    }
+                    (_, Err(error)) => Err(ProcessManagerError::Launch(error)),
+                    (None, Ok(_)) => unreachable!("spawn_process only accepts process plans"),
+                };
 
-                        children.insert(process.launch_id, (process.clone(), child));
+                let _ = reply.send(result);
+            }
+            Ok(WorkerCommand::Activate { launch_id, reply }) => {
+                let result = match pending_children.remove(&launch_id) {
+                    Some((process, child)) => {
+                        children.insert(launch_id, (process.clone(), child));
 
                         shared
                             .running
@@ -222,11 +266,10 @@ fn worker_loop(receiver: Receiver<WorkerCommand>, shared: Arc<SharedState>) {
                             .unwrap_or_else(|e| e.into_inner())
                             .push(process.clone());
 
-                        publish(&shared, ProcessEvent::Started(process.clone()));
-                        Ok(process)
+                        publish(&shared, ProcessEvent::Started(process));
+                        Ok(())
                     }
-                    (_, Err(error)) => Err(ProcessManagerError::Launch(error)),
-                    (None, Ok(_)) => unreachable!("spawn_process only accepts process plans"),
+                    None => Err(ProcessManagerError::UnknownProcess(launch_id)),
                 };
 
                 let _ = reply.send(result);
@@ -262,6 +305,7 @@ fn worker_loop(receiver: Receiver<WorkerCommand>, shared: Arc<SharedState>) {
             }
             Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 shutdown_children(&mut children, &shared);
+                shutdown_pending_children(&mut pending_children);
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -395,6 +439,14 @@ fn shutdown_children(children: &mut HashMap<u64, (RunningProcess, Child)>, share
                     exit_code: status.code(),
                 },
             );
+        }
+    }
+}
+
+fn shutdown_pending_children(pending: &mut HashMap<u64, (RunningProcess, Child)>) {
+    for (_, (process, mut child)) in pending.drain() {
+        if stop_child(&mut child, process.pid).is_err() {
+            let _ = force_stop_child(&mut child, process.pid);
         }
     }
 }
@@ -623,6 +675,33 @@ mod tests {
         ));
 
         assert!(manager.snapshot().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_launch_is_invisible_until_activation() {
+        let manager = ProcessManager::new().unwrap();
+        let events = manager.subscribe();
+
+        let process = manager.launch_deferred(long_process_plan()).unwrap();
+
+        assert!(manager.snapshot().is_empty());
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+
+        manager.activate(process.launch_id).unwrap();
+
+        assert_eq!(manager.snapshot(), vec![process.clone()]);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Started(process.clone())
+        );
+
+        manager.stop(process.launch_id).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Exited { process: exited, .. }
+                if exited.launch_id == process.launch_id
+        ));
     }
 
     #[test]
