@@ -1,5 +1,6 @@
 pub mod dbus;
 pub mod exec;
+pub mod instance;
 pub mod launch;
 pub mod process;
 pub mod process_manager;

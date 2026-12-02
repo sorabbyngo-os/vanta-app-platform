@@ -170,7 +170,7 @@ fn expand_single_argument(
 }
 
 pub fn executable_path(arguments: &[String]) -> Option<&Path> {
-    arguments.first().map(|executable| Path::new(executable))
+    arguments.first().map(Path::new)
 }
 
 #[cfg(test)]

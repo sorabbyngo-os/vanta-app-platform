@@ -7,7 +7,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
-    thread,
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -41,6 +41,8 @@ pub enum ProcessManagerError {
     Launch(ProcessLaunchError),
     WorkerUnavailable,
     WorkerStart(io::Error),
+    Stop(io::Error),
+    UnknownProcess(u64),
 }
 
 impl std::fmt::Display for ProcessManagerError {
@@ -49,6 +51,8 @@ impl std::fmt::Display for ProcessManagerError {
             Self::Launch(error) => write!(f, "{error}"),
             Self::WorkerUnavailable => write!(f, "Process manager worker is unavailable"),
             Self::WorkerStart(error) => write!(f, "Could not start process manager: {error}"),
+            Self::Stop(error) => write!(f, "Could not stop managed process: {error}"),
+            Self::UnknownProcess(id) => write!(f, "No managed process with launch ID {id}"),
         }
     }
 }
@@ -71,12 +75,37 @@ enum WorkerCommand {
         plan: LaunchPlan,
         reply: Sender<Result<RunningProcess, ProcessManagerError>>,
     },
+    Stop {
+        launch_id: u64,
+        reply: Sender<Result<(), ProcessManagerError>>,
+    },
+    Shutdown,
 }
 
 #[derive(Clone)]
 pub struct ProcessManager {
+    inner: Arc<ManagerInner>,
+}
+
+struct ManagerInner {
     commands: Sender<WorkerCommand>,
     shared: Arc<SharedState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ManagerInner {
+    fn drop(&mut self) {
+        let _ = self.commands.send(WorkerCommand::Shutdown);
+
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl ProcessManager {
@@ -90,20 +119,41 @@ impl ProcessManager {
 
         let worker_state = Arc::clone(&shared);
 
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("vanta-process-manager".into())
             .spawn(move || worker_loop(receiver, worker_state))
             .map_err(ProcessManagerError::WorkerStart)?;
 
-        Ok(Self { commands, shared })
+        Ok(Self {
+            inner: Arc::new(ManagerInner {
+                commands,
+                shared,
+                worker: Mutex::new(Some(worker)),
+            }),
+        })
     }
 
     /// Request an application launch and receive its process identity.
     pub fn launch(&self, plan: LaunchPlan) -> Result<RunningProcess, ProcessManagerError> {
         let (reply, response) = mpsc::channel();
 
-        self.commands
+        self.inner
+            .commands
             .send(WorkerCommand::Launch { plan, reply })
+            .map_err(|_| ProcessManagerError::WorkerUnavailable)?;
+
+        response
+            .recv()
+            .map_err(|_| ProcessManagerError::WorkerUnavailable)?
+    }
+
+    /// Stop a process managed by this manager, identified by its launch ID.
+    pub fn stop(&self, launch_id: u64) -> Result<(), ProcessManagerError> {
+        let (reply, response) = mpsc::channel();
+
+        self.inner
+            .commands
+            .send(WorkerCommand::Stop { launch_id, reply })
             .map_err(|_| ProcessManagerError::WorkerUnavailable)?;
 
         response
@@ -114,6 +164,7 @@ impl ProcessManager {
     /// Return a consistent snapshot of currently tracked processes.
     pub fn snapshot(&self) -> Vec<RunningProcess> {
         let running = self
+            .inner
             .shared
             .running
             .lock()
@@ -125,7 +176,8 @@ impl ProcessManager {
     pub fn subscribe(&self) -> Receiver<ProcessEvent> {
         let (sender, receiver) = mpsc::channel();
 
-        self.shared
+        self.inner
+            .shared
             .subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -179,23 +231,194 @@ fn worker_loop(receiver: Receiver<WorkerCommand>, shared: Arc<SharedState>) {
 
                 let _ = reply.send(result);
             }
+            Ok(WorkerCommand::Stop { launch_id, reply }) => {
+                let result = match children.remove(&launch_id) {
+                    Some((process, mut child)) => match stop_child(&mut child, process.pid) {
+                        Ok(status) => {
+                            shared
+                                .running
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .retain(|item| item.launch_id != launch_id);
+                            publish(
+                                &shared,
+                                ProcessEvent::Exited {
+                                    process,
+                                    success: status.success(),
+                                    exit_code: status.code(),
+                                },
+                            );
+                            Ok(())
+                        }
+                        Err(error) => {
+                            children.insert(launch_id, (process, child));
+                            Err(error)
+                        }
+                    },
+                    None => Err(ProcessManagerError::UnknownProcess(launch_id)),
+                };
+
+                let _ = reply.send(result);
+            }
+            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                shutdown_children(&mut children, &shared);
+                break;
+            }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
         }
 
         reap_children(&mut children, &shared);
     }
 }
 
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: i32) -> io::Result<()> {
+    let result = unsafe { libc::kill(-(pid as i32), signal) };
+
+    if result == 0 {
+        return Ok(());
+    }
+
+    let error = io::Error::last_os_error();
+
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+
+    Err(error)
+}
+
+#[cfg(unix)]
+fn process_group_exists(pid: u32) -> io::Result<bool> {
+    let result = unsafe { libc::kill(-(pid as i32), 0) };
+
+    if result == 0 {
+        return Ok(true);
+    }
+
+    let error = io::Error::last_os_error();
+
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return Ok(true);
+    }
+
+    Err(error)
+}
+
+#[cfg(unix)]
+fn wait_for_process_group_exit(pid: u32) -> io::Result<()> {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+
+    loop {
+        if !process_group_exists(pid)? {
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process group did not exit after SIGKILL",
+            ));
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn stop_child(
+    child: &mut Child,
+    pid: u32,
+) -> Result<std::process::ExitStatus, ProcessManagerError> {
+    use std::time::Instant;
+
+    signal_process_group(pid, libc::SIGTERM).map_err(ProcessManagerError::Stop)?;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+
+    loop {
+        if let Some(status) = child.try_wait().map_err(ProcessManagerError::Stop)? {
+            signal_process_group(pid, libc::SIGKILL).map_err(ProcessManagerError::Stop)?;
+            wait_for_process_group_exit(pid).map_err(ProcessManagerError::Stop)?;
+            return Ok(status);
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    signal_process_group(pid, libc::SIGKILL).map_err(ProcessManagerError::Stop)?;
+
+    let status = child.wait().map_err(ProcessManagerError::Stop)?;
+    wait_for_process_group_exit(pid).map_err(ProcessManagerError::Stop)?;
+
+    Ok(status)
+}
+
+#[cfg(not(unix))]
+fn stop_child(
+    child: &mut Child,
+    _pid: u32,
+) -> Result<std::process::ExitStatus, ProcessManagerError> {
+    child.kill().map_err(ProcessManagerError::Stop)?;
+    child.wait().map_err(ProcessManagerError::Stop)
+}
+
+fn shutdown_children(children: &mut HashMap<u64, (RunningProcess, Child)>, shared: &SharedState) {
+    for (_, (process, mut child)) in children.drain() {
+        let status = match stop_child(&mut child, process.pid) {
+            Ok(status) => Some(status),
+            Err(_) => force_stop_child(&mut child, process.pid),
+        };
+
+        if let Some(status) = status {
+            shared
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|item| item.launch_id != process.launch_id);
+
+            publish(
+                shared,
+                ProcessEvent::Exited {
+                    process,
+                    success: status.success(),
+                    exit_code: status.code(),
+                },
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn force_stop_child(child: &mut Child, pid: u32) -> Option<std::process::ExitStatus> {
+    signal_process_group(pid, libc::SIGKILL).ok()?;
+    let status = child.wait().ok()?;
+    wait_for_process_group_exit(pid).ok()?;
+    Some(status)
+}
+
+#[cfg(not(unix))]
+fn force_stop_child(child: &mut Child, _pid: u32) -> Option<std::process::ExitStatus> {
+    child.kill().ok()?;
+    child.wait().ok()
+}
+
 fn reap_children(children: &mut HashMap<u64, (RunningProcess, Child)>, shared: &SharedState) {
     let mut completed = Vec::new();
 
     for (launch_id, (process, child)) in children.iter_mut() {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                completed.push((*launch_id, process.clone(), status));
-            }
-            Ok(None) | Err(_) => {}
+        if let Ok(Some(status)) = child.try_wait() {
+            completed.push((*launch_id, process.clone(), status));
         }
     }
 
@@ -238,6 +461,138 @@ mod tests {
             working_directory: None,
             startup_wm_class: None,
         }
+    }
+
+    #[cfg(unix)]
+    fn long_process_plan() -> LaunchPlan {
+        LaunchPlan::Process {
+            executable: PathBuf::from("/usr/bin/sleep"),
+            arguments: vec!["/usr/bin/sleep".into(), "10".into()],
+            working_directory: None,
+            startup_wm_class: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_with_term_ignoring_helper_plan() -> LaunchPlan {
+        LaunchPlan::Process {
+            executable: PathBuf::from("/bin/sh"),
+            arguments: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "trap 'exit 0' TERM; (trap '' TERM; exec /usr/bin/sleep 10) & wait".into(),
+            ],
+            working_directory: None,
+            startup_wm_class: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_terminates_helpers_after_direct_child_exits() {
+        let manager = ProcessManager::new().unwrap();
+        let events = manager.subscribe();
+        let process = manager
+            .launch(process_with_term_ignoring_helper_plan())
+            .unwrap();
+
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Started(process.clone())
+        );
+
+        manager.stop(process.launch_id).unwrap();
+
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Exited { process: exited, .. }
+                if exited.launch_id == process.launch_id
+        ));
+
+        assert_eq!(
+            unsafe { libc::kill(-(process.pid as i32), 0) },
+            -1,
+            "the application process group should no longer exist"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_running_process_and_publishes_exit() {
+        let manager = ProcessManager::new().unwrap();
+        let events = manager.subscribe();
+
+        let process = manager.launch(long_process_plan()).unwrap();
+
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Started(process.clone())
+        );
+        assert_eq!(manager.snapshot().len(), 1);
+
+        manager.stop(process.launch_id).unwrap();
+
+        assert!(manager.snapshot().is_empty());
+
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Exited {
+                process: exited,
+                success: false,
+                ..
+            } if exited.launch_id == process.launch_id
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_manager_drop_stops_children_and_preserves_clone_lifetime() {
+        let manager = ProcessManager::new().unwrap();
+        let clone = manager.clone();
+        let events = manager.subscribe();
+        let process = manager.launch(long_process_plan()).unwrap();
+
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Started(process.clone())
+        );
+
+        assert!(manager
+            .snapshot()
+            .iter()
+            .any(|item| item.launch_id == process.launch_id));
+        drop(manager);
+
+        // Dropping one clone must not shut down the shared worker.
+        assert_eq!(clone.snapshot().len(), 1);
+
+        drop(clone);
+
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ProcessEvent::Exited { process: exited, .. }
+                if exited.launch_id == process.launch_id
+        ));
+
+        // The worker has reaped the direct child before the final drop returns.
+        assert_eq!(
+            unsafe { libc::kill(process.pid as i32, 0) },
+            -1,
+            "managed child should no longer exist"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_unknown_process_returns_error() {
+        let manager = ProcessManager::new().unwrap();
+
+        assert!(matches!(
+            manager.stop(u64::MAX),
+            Err(ProcessManagerError::UnknownProcess(id)) if id == u64::MAX
+        ));
     }
 
     #[cfg(unix)]

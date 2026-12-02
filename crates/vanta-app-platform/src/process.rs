@@ -57,6 +57,14 @@ pub fn spawn_process(plan: &LaunchPlan) -> Result<Child, ProcessLaunchError> {
         command.current_dir(directory);
     }
 
+    // Isolate the application in its own process group so the manager can
+    // control its process tree without affecting unrelated processes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
     Ok(command.spawn()?)
 }
 

@@ -9,3 +9,5 @@ zbus = {
     default-features = false,
     features = ["default-rt", "proxy"]
 }
+
+libc = "0.2"
