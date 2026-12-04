@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fmt,
     sync::{mpsc::Receiver, Mutex},
 };
@@ -103,6 +104,12 @@ impl InstanceManager {
                 window_owners: HashMap::new(),
             }),
         })
+    }
+
+    /// Configure additional environment variables for subsequently launched
+    /// application processes.
+    pub fn set_child_environment(&self, environment: Vec<(OsString, OsString)>) {
+        self.processes.set_child_environment(environment);
     }
 
     /// Launch a process-backed application and create a distinct instance.

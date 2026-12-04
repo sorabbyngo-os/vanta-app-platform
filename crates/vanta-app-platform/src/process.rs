@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     io,
     process::{Child, Command},
 };
@@ -32,6 +33,14 @@ impl From<io::Error> for ProcessLaunchError {
 ///
 /// Arguments are passed directly to the executable. No shell is involved.
 pub fn spawn_process(plan: &LaunchPlan) -> Result<Child, ProcessLaunchError> {
+    spawn_process_with_environment(plan, &[])
+}
+
+/// Spawn a process with additional environment variables for the child only.
+pub fn spawn_process_with_environment(
+    plan: &LaunchPlan,
+    environment: &[(OsString, OsString)],
+) -> Result<Child, ProcessLaunchError> {
     let LaunchPlan::Process {
         executable,
         arguments,
@@ -56,6 +65,8 @@ pub fn spawn_process(plan: &LaunchPlan) -> Result<Child, ProcessLaunchError> {
     if let Some(directory) = working_directory {
         command.current_dir(directory);
     }
+
+    command.envs(environment.iter().cloned());
 
     // Isolate the application in its own process group so the manager can
     // control its process tree without affecting unrelated processes.

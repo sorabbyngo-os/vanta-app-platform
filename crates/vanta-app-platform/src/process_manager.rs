@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
     io,
     path::PathBuf,
     process::Child,
@@ -13,7 +14,7 @@ use std::{
 
 use crate::{
     launch::LaunchPlan,
-    process::{spawn_process, ProcessLaunchError},
+    process::{spawn_process_with_environment, ProcessLaunchError},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -68,6 +69,7 @@ impl From<ProcessLaunchError> for ProcessManagerError {
 struct SharedState {
     running: Mutex<Vec<RunningProcess>>,
     subscribers: Mutex<Vec<Sender<ProcessEvent>>>,
+    child_environment: Mutex<Vec<(OsString, OsString)>>,
 }
 
 enum WorkerCommand {
@@ -119,6 +121,7 @@ impl ProcessManager {
         let shared = Arc::new(SharedState {
             running: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
+            child_environment: Mutex::new(Vec::new()),
         });
 
         let worker_state = Arc::clone(&shared);
@@ -135,6 +138,17 @@ impl ProcessManager {
                 worker: Mutex::new(Some(worker)),
             }),
         })
+    }
+
+    /// Set additional environment variables inherited by subsequently spawned
+    /// child processes. This does not modify the manager or parent environment.
+    pub fn set_child_environment(&self, environment: Vec<(OsString, OsString)>) {
+        *self
+            .inner
+            .shared
+            .child_environment
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = environment;
     }
 
     /// Request an application launch and receive its active process identity.
@@ -236,7 +250,16 @@ fn worker_loop(receiver: Receiver<WorkerCommand>, shared: Arc<SharedState>) {
                     _ => None,
                 };
 
-                let result = match (metadata, spawn_process(&plan)) {
+                let environment = shared
+                    .child_environment
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+
+                let result = match (
+                    metadata,
+                    spawn_process_with_environment(&plan, &environment),
+                ) {
                     (Some((executable, startup_wm_class)), Ok(child)) => {
                         let process = RunningProcess {
                             launch_id: next_id,

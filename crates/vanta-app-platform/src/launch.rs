@@ -90,6 +90,15 @@ pub fn prepare_launch(
         return Ok(LaunchPlan::DbusActivate { application_id });
     }
 
+    return prepare_process_launch(application, input);
+}
+
+/// Prepare a direct process launch, deliberately bypassing D-Bus activation.
+/// The normal `prepare_launch` API retains its D-Bus-first behavior.
+pub fn prepare_process_launch(
+    application: &Application,
+    input: &LaunchInput,
+) -> Result<LaunchPlan, LaunchError> {
     let context = ExecContext {
         files: &input.files,
         uris: &input.uris,
