@@ -622,6 +622,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn final_manager_drop_stops_pending_children() {
+        let manager = ProcessManager::new().unwrap();
+        let events = manager.subscribe();
+        let process = manager.launch_deferred(long_process_plan()).unwrap();
+
+        assert!(manager.snapshot().is_empty());
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+
+        drop(manager);
+
+        // Shutdown must terminate a child even if it was never activated.
+        assert_eq!(
+            unsafe { libc::kill(-(process.pid as i32), 0) },
+            -1,
+            "pending process group should no longer exist after manager shutdown"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn final_manager_drop_stops_children_and_preserves_clone_lifetime() {
         let manager = ProcessManager::new().unwrap();
         let clone = manager.clone();
