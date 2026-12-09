@@ -96,6 +96,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn child_receives_configured_wayland_display() {
+        let plan = LaunchPlan::Process {
+            executable: PathBuf::from("/bin/sh"),
+            arguments: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"test "$WAYLAND_DISPLAY" = "wayland-vanta-test""#.into(),
+            ],
+            working_directory: None,
+            startup_wm_class: None,
+        };
+
+        let environment = vec![(
+            OsString::from("WAYLAND_DISPLAY"),
+            OsString::from("wayland-vanta-test"),
+        )];
+
+        let status = spawn_process_with_environment(&plan, &environment)
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        assert!(
+            status.success(),
+            "child did not receive the configured Wayland display"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn spawns_process_and_returns_child_handle() {
         let mut child = spawn_process(&true_plan()).unwrap();
         let status = child.wait().unwrap();

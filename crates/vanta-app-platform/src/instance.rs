@@ -597,6 +597,54 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn launch_preserves_configured_wayland_display_environment() {
+        let manager = InstanceManager::new().unwrap();
+
+        manager.set_child_environment(vec![(
+            std::ffi::OsString::from("WAYLAND_DISPLAY"),
+            std::ffi::OsString::from("wayland-vanta-test"),
+        )]);
+
+        let plan = LaunchPlan::Process {
+            executable: PathBuf::from("/bin/sh"),
+            arguments: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"test "$WAYLAND_DISPLAY" = "wayland-vanta-test""#.into(),
+            ],
+            working_directory: None,
+            startup_wm_class: Some("WaylandEnvironmentTest".into()),
+        };
+
+        let instance = manager
+            .launch("org.example.WaylandEnvironmentTest.desktop", plan)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        loop {
+            let current = manager.get(instance.id).unwrap();
+
+            if let InstanceLifecycle::Exited { success, exit_code } = current.lifecycle {
+                assert!(
+                    success,
+                    "launched process did not receive the configured WAYLAND_DISPLAY"
+                );
+                assert_eq!(exit_code, Some(0));
+                break;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "Wayland environment test process did not exit in time"
+            );
+
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn immediate_exit_is_reconciled_after_deferred_activation() {
         let manager = InstanceManager::new().unwrap();
         let plan = LaunchPlan::Process {
